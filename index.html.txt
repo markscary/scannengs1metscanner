@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="nl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>GS1 THT Scanner</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial; margin: 24px; }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; }
+    label { display: block; font-size: 12px; color: #444; margin-bottom: 6px; }
+    input, select, button { padding: 10px 12px; font-size: 14px; }
+    input[type="number"] { width: 120px; }
+    input[type="date"] { width: 180px; }
+    .hint { margin: 10px 0 18px; color: #555; font-size: 13px; }
+    table { border-collapse: collapse; width: 100%; margin-top: 16px; }
+    th, td { border: 1px solid #ddd; padding: 10px; font-size: 13px; vertical-align: top; }
+    th { background: #f6f6f6; text-align: left; }
+    .ok { font-weight: 700; }
+    .warn { font-weight: 800; }
+    .small { color: #666; font-size: 12px; }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; border: 1px solid #ddd; }
+    .pill.ok { background: #eefbf0; }
+    .pill.warn { background: #fff2f2; }
+    .controls { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+    .danger { color: #b00020; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  </style>
+</head>
+<body>
+  <h1>GS1 THT Scanner</h1>
+
+  <div class="row">
+    <div>
+      <label>Toetsdatum (basis voor vergelijking)</label>
+      <input id="refDate" type="date" />
+      <div class="small">Laat leeg = vandaag</div>
+    </div>
+
+    <div>
+      <label>Drempel (maanden vóór THT)</label>
+      <input id="thresholdMonths" type="number" min="0" step="1" value="3" />
+      <div class="small">Voorbeeld: 3 = attentie vanaf 3 maanden vóór THT</div>
+    </div>
+
+    <div>
+      <label>Scan invoer (optioneel: plakken / typen)</label>
+      <input id="scanInput" type="text" placeholder="Scan hier (scanner eindigt meestal met Enter)" style="width: 420px;" autocomplete="off" />
+      <div class="small">Tip: klik hier één keer en scan dan door</div>
+    </div>
+  </div>
+
+  <div class="hint">
+    Ondersteund: AI (17) THT (YYMMDD). Ook GS1 met haakjes (17) of zonder, en FNC1 (ASCII 29) separators.
+    <br/>Voorbeeld: <span class="mono">(01)08712345678903(17)301231(10)LOT123</span>
+  </div>
+
+  <div class="controls">
+    <button id="btnExport">Export CSV</button>
+    <button id="btnClear">Lijst wissen</button>
+    <span class="small">Totaal scans: <b id="count">0</b></span>
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>#</th>
+        <th>Tijd</th>
+        <th>GTIN (01)</th>
+        <th>Lot (10)</th>
+        <th>THT (17)</th>
+        <th>Status</th>
+        <th>Ruwe scan</th>
+      </tr>
+    </thead>
+    <tbody id="tbody"></tbody>
+  </table>
+
+<script>
+/**
+ * GS1 parsing notes:
+ * - We care about:
+ *   - (01) GTIN: fixed length 14
+ *   - (17) Expiry: fixed length 6 (YYMMDD)
+ *   - (10) Lot: variable length up to FNC1 separator (ASCII 29) or end
+ * - Input may include parentheses or not.
+ * - Some scanners replace FNC1 with GS (ASCII 29) char.
+ */
+
+const STORAGE_KEY = "gs1_scans_v1";
+
+function todayISO() {
+  const d = new Date();
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth()+1).padStart(2,"0");
+  const dd = String(d.getDate()).padStart(2,"0");
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function addMonths(date, months) {
+  // JS date overflow handled by Date object
+  const d = new Date(date.getTime());
+  const targetMonth = d.getMonth() + months;
+  d.setMonth(targetMonth);
+  return d;
+}
+
+function parseYYMMDDtoDate(yyMMdd) {
+  if (!/^\d{6}$/.test(yyMMdd)) return null;
+  const yy = Number(yyMMdd.slice(0,2));
+  const mm = Number(yyMMdd.slice(2,4));
+  const dd = Number(yyMMdd.slice(4,6));
+  // Simple pivot: 00-79 => 2000-2079, 80-99 => 1980-1999
+  const year = (yy <= 79) ? 2000 + yy : 1900 + yy;
+  if (mm < 1 || mm > 12 || dd < 1 || dd > 31) return null;
+  const dt = new Date(year, mm-1, dd);
+  // Validate (e.g., 30 Feb)
+  if (dt.getFullYear() !== year || dt.getMonth() !== (mm-1) || dt.getDate() !== dd) return null;
+  return dt;
+}
+
+function normalizeScan(raw) {
+  if (!raw) return "";
+  // Remove surrounding whitespace
+  let s = raw.trim();
+
+  // Replace common group separator representations with ASCII 29
+  // Some scanners may emit GS as actual char already; keep it.
+  s = s.replace(/\\x1D/gi, String.fromCharCode(29));
+  s = s.replace(/<GS>/gi, String.fromCharCode(29));
+
+  return s;
+}
+
+function parseGS1(raw) {
+  const GS = String.fromCharCode(29);
+  const s = normalizeScan(raw);
+
+  // Strategy:
+  // 1) If parentheses exist, we can read "(AI)DATA" patterns.
+  // 2) Else, scan sequentially by known AIs and fixed lengths.
+  // We'll implement robust-ish hybrid:
+  const result = { gtin: "", expiry: "", lot: "" };
+
+  // Helper to extract with parentheses: (01).... (17).... (10)...
+  if (s.includes("(") && s.includes(")")) {
+    // Split by "(" and parse tokens like "01)...."
+    const parts = s.split("(").slice(1);
+    // rebuild map; data may still contain further "(..)" but split handles it.
+    for (const part of parts) {
+      const idx = part.indexOf(")");
+      if (idx === -1) continue;
+      const ai = part.slice(0, idx);
+      let data = part.slice(idx+1);
+
+      // If there are group separators inside, keep for variable length stopping
+      // But in parentheses format, next "(" will have been split; so data is safe.
+
+      if (ai === "01") {
+        result.gtin = data.slice(0,14);
+      } else if (ai === "17") {
+        result.expiry = data.slice(0,6);
+      } else if (ai === "10") {
+        // variable length, take until GS if present, else whole
+        const gsPos = data.indexOf(GS);
+        result.lot = (gsPos >= 0) ? data.slice(0, gsPos) : data;
+      }
+    }
+    return result;
+  }
+
+  // No parentheses: sequential read
+  // Remove any non-printing chars except GS
+  const cleaned = s.replace(/[^\x20-\x7E\x1D]/g, "");
+  let i = 0;
+
+  function peek(n) { return cleaned.slice(i, i+n); }
+  function take(n) { const out = cleaned.slice(i, i+n); i += n; return out; }
+
+  while (i < cleaned.length) {
+    // Skip GS separators
+    if (cleaned[i] === GS) { i++; continue; }
+
+    const ai2 = peek(2);
+    if (ai2 === "01") {
+      take(2);
+      result.gtin = take(14);
+      continue;
+    }
+    if (ai2 === "17") {
+      take(2);
+      result.expiry = take(6);
+      continue;
+    }
+    if (ai2 === "10") {
+      take(2);
+      // variable until GS or end
+      let start = i;
+      while (i < cleaned.length && cleaned[i] !== GS) i++;
+      result.lot = cleaned.slice(start, i);
+      continue;
+    }
+
+    // Unknown AI: advance 1 to avoid infinite loop
+    i++;
+  }
+
+  return result;
+}
+
+function getRefDate() {
+  const v = document.getElementById("refDate").value;
+  if (v) return new Date(v + "T00:00:00");
+  // today local
+  const t = new Date();
+  return new Date(t.getFullYear(), t.getMonth(), t.getDate());
+}
+
+function evaluateStatus(expiryDate, thresholdMonths) {
+  if (!expiryDate) return { label: "GEEN THT GEVONDEN", kind: "warn" };
+
+  const ref = getRefDate();
+  const alertFrom = addMonths(expiryDate, -thresholdMonths); // months before expiry
+  // If ref date >= alertFrom => warn
+  const isWarn = ref.getTime() >= alertFrom.getTime();
+  return isWarn
+    ? { label: `ATTENTIE (≤ ${thresholdMonths} mnd voor THT)`, kind: "warn" }
+    : { label: "OK", kind: "ok" };
+}
+
+function fmtDate(d) {
+  if (!d) return "";
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth()+1).padStart(2,"0");
+  const dd = String(d.getDate()).padStart(2,"0");
+  return `${dd}-${mm}-${yyyy}`;
+}
+
+function nowStamp() {
+  const d = new Date();
+  return d.toLocaleString("nl-NL");
+}
+
+let scans = [];
+
+function load() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) scans = JSON.parse(raw);
+  } catch (_) {}
+  render();
+}
+
+function save() {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(scans));
+}
+
+function render() {
+  const tbody = document.getElementById("tbody");
+  tbody.innerHTML = "";
+  scans.forEach((r, idx) => {
+    const tr = document.createElement("tr");
+
+    const statusClass = r.statusKind === "warn" ? "pill warn" : "pill ok";
+
+    tr.innerHTML = `
+      <td>${idx+1}</td>
+      <td>${r.time}</td>
+      <td class="mono">${r.gtin || ""}</td>
+      <td class="mono">${r.lot || ""}</td>
+      <td>${r.expiryFmt || ""}</td>
+      <td><span class="${statusClass}">${r.statusLabel}</span></td>
+      <td class="mono">${escapeHtml(r.raw)}</td>
+    `;
+    tbody.appendChild(tr);
+  });
+
+  document.getElementById("count").textContent = String(scans.length);
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (m) => ({
+    "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#039;"
+  }[m]));
+}
+
+function addScan(raw) {
+  const parsed = parseGS1(raw);
+  const expiryDate = parseYYMMDDtoDate(parsed.expiry || "");
+  const threshold = Number(document.getElementById("thresholdMonths").value || 0);
+
+  const status = evaluateStatus(expiryDate, threshold);
+
+  scans.unshift({
+    time: nowStamp(),
+    raw: normalizeScan(raw),
+    gtin: parsed.gtin || "",
+    lot: parsed.lot || "",
+    expiry: parsed.expiry || "",
+    expiryFmt: expiryDate ? fmtDate(expiryDate) : "",
+    statusLabel: status.label,
+    statusKind: status.kind
+  });
+
+  save();
+  render();
+}
+
+function exportCSV() {
+  const header = ["tijd","gtin","lot","tht_yyMMdd","tht_formatted","status","raw_scan"];
+  const rows = scans.map(r => [
+    r.time, r.gtin, r.lot, r.expiry, r.expiryFmt, r.statusLabel, r.raw
+  ].map(csvEscape).join(","));
+  const csv = [header.join(","), ...rows].join("\n");
+
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `gs1_scans_${todayISO()}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+function csvEscape(v) {
+  const s = String(v ?? "");
+  if (/[,"\n]/.test(s)) return `"${s.replace(/"/g,'""')}"`;
+  return s;
+}
+
+// Input handling: scanners typically send Enter at end
+const scanInput = document.getElementById("scanInput");
+scanInput.focus();
+
+scanInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    const v = scanInput.value.trim();
+    if (v) addScan(v);
+    scanInput.value = "";
+  }
+});
+
+document.getElementById("btnExport").addEventListener("click", exportCSV);
+
+document.getElementById("btnClear").addEventListener("click", () => {
+  if (!confirm("Weet je zeker dat je de lijst wilt wissen?")) return;
+  scans = [];
+  save();
+  render();
+});
+
+// Re-evaluate statuses if settings change
+document.getElementById("thresholdMonths").addEventListener("change", () => {
+  // recompute all
+  scans = scans.map(r => {
+    const expiryDate = parseYYMMDDtoDate(r.expiry || "");
+    const threshold = Number(document.getElementById("thresholdMonths").value || 0);
+    const status = evaluateStatus(expiryDate, threshold);
+    return { ...r, statusLabel: status.label, statusKind: status.kind };
+  });
+  save();
+  render();
+});
+
+document.getElementById("refDate").addEventListener("change", () => {
+  // recompute all
+  scans = scans.map(r => {
+    const expiryDate = parseYYMMDDtoDate(r.expiry || "");
+    const threshold = Number(document.getElementById("thresholdMonths").value || 0);
+    const status = evaluateStatus(expiryDate, threshold);
+    return { ...r, statusLabel: status.label, statusKind: status.kind };
+  });
+  save();
+  render();
+});
+
+load();
+</script>
+</body>
+</html>
